@@ -1,9 +1,11 @@
 import os
 from pathlib import Path
+from secrets import token_hex
 from uuid import uuid4
 
 import psycopg
 import pytest
+from argon2 import PasswordHasher
 from fastapi.testclient import TestClient
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
@@ -54,3 +56,30 @@ def client(db, monkeypatch):
     monkeypatch.setenv("DATABASE_URL", db)
     with TestClient(app) as test_client:
         yield test_client
+
+
+@pytest.fixture
+def jwt_secret(monkeypatch):
+    secret = token_hex(32)
+    monkeypatch.setenv("JWT_SECRET", secret)
+    return secret
+
+
+@pytest.fixture
+def users(db):
+    hasher = PasswordHasher()
+    accounts = {}
+    with psycopg.connect(db) as conn:
+        for username, role in (
+            ("client_a", "client"),
+            ("client_b", "client"),
+            ("operator", "operator"),
+            ("auditor", "auditor"),
+        ):
+            password = token_hex(16)
+            user_id = conn.execute(
+                "INSERT INTO users (username, password_hash, role) VALUES (%s, %s, %s) "
+                "RETURNING id", (username, hasher.hash(password), role),
+            ).fetchone()[0]
+            accounts[username] = (user_id, password)
+    return accounts
