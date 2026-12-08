@@ -1,7 +1,7 @@
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from time import monotonic, sleep, time
 
 import jwt
@@ -474,3 +474,104 @@ def test_concurrent_withdrawal_decisions_commit_only_one_event(client, db, users
         (users["client_a"][0], "created", None, "pending"),
         (users["operator"][0], winner, "pending", winner),
     ]
+
+
+def test_audit_list_requires_authentication(client):
+    response = client.get("/audit-events")
+    assert response.status_code == 401
+    assert response.headers["WWW-Authenticate"] == "Bearer"
+
+
+@pytest.mark.parametrize("username", ["client_a", "operator"])
+def test_audit_list_is_auditor_only(client, withdrawal_auth, username):
+    assert client.get("/audit-events", headers=withdrawal_auth(username)).status_code == 403
+
+
+def test_audit_http_flow_finds_approval_with_actor_and_date_filters(client, db, users, withdrawal_auth):
+    owner = withdrawal_auth("client_a")
+    other = withdrawal_auth("client_b")
+    operator = withdrawal_auth("operator")
+    auditor = withdrawal_auth("auditor")
+    withdrawal = create_withdrawal(client, owner)
+    path = f"/withdrawals/{withdrawal['id']}"
+    assert client.get(path, headers=owner).status_code == 200
+    assert client.get(path, headers=other).status_code == 404
+    assert client.get("/withdrawals?status=pending", headers=operator).json() == [withdrawal]
+    decision = client.post(f"{path}/decision", json={"decision": "approved"}, headers=operator)
+    assert decision.status_code == 200
+    assert decision.json()["status"] == "approved"
+
+    with psycopg.connect(db) as conn:
+        event_id, timestamp = conn.execute(
+            "SELECT id, created_at FROM public.audit_events WHERE action = 'approved'"
+        ).fetchone()
+
+    actor_id = users["operator"][0]
+    start = timestamp.astimezone(timezone(timedelta(hours=-3))).isoformat()
+    response = client.get("/audit-events", headers=auditor, params={
+        "actor_id": actor_id, "start": start, "limit": 1, "offset": 0,
+    })
+    assert response.status_code == 200
+    event, = response.json()
+    assert event == {
+        "id": event_id, "actor_id": actor_id, "withdrawal_id": withdrawal["id"],
+        "action": "approved", "previous_status": "pending", "new_status": "approved",
+        "created_at": event["created_at"],
+    }
+    assert datetime.fromisoformat(event["created_at"]) == timestamp
+
+    for params, expected in (
+        ({"actor_id": actor_id}, ["approved"]),
+        ({"actor_id": actor_id, "end": start}, []),
+        ({"start": start, "end": (timestamp + timedelta(seconds=1)).isoformat()}, ["approved"]),
+        ({"actor_id": actor_id, "offset": 1}, []),
+        ({}, ["approved", "created"]),
+    ):
+        response = client.get("/audit-events", headers=auditor, params=params)
+        assert response.status_code == 200
+        assert [event["action"] for event in response.json()] == expected
+
+
+def test_audit_pages_break_timestamp_ties_by_descending_id(client, db, withdrawal_auth):
+    owner = withdrawal_auth("client_a")
+    auditor = withdrawal_auth("auditor")
+    first = create_withdrawal(client, owner)
+    second = create_withdrawal(client, owner)
+    older = create_withdrawal(client, owner)
+    with psycopg.connect(db) as conn:
+        conn.execute(
+            "UPDATE public.audit_events SET created_at = CASE WHEN withdrawal_id = %s "
+            "THEN %s ELSE %s END",
+            (older["id"], datetime(2025, 12, 31, tzinfo=timezone.utc),
+             datetime(2026, 1, 1, tzinfo=timezone.utc)),
+        )
+
+    events = []
+    for offset in (0, 1, 2):
+        response = client.get("/audit-events", headers=auditor, params={
+            "limit": 1, "offset": offset,
+        })
+        assert response.status_code == 200
+        event, = response.json()
+        events.append(event)
+    assert events[0]["created_at"] == events[1]["created_at"]
+    assert events[0]["id"] > events[1]["id"]
+    assert [event["withdrawal_id"] for event in events] == [second["id"], first["id"], older["id"]]
+
+
+def test_audit_list_rejects_invalid_dates_actor_and_paging(client, withdrawal_auth):
+    auditor = withdrawal_auth("auditor")
+    start = "2026-01-01T00:00:00Z"
+    for params in (
+        {"start": "2026-01-01T00:00:00"}, {"end": "2026-01-02T00:00:00"},
+        {"start": "not-a-date"}, {"start": "1767225600"},
+        {"start": start, "end": "2025-01-01T00:00:00Z"},
+        {"start": start, "end": "2025-12-31T21:00:00-03:00"},
+        {"actor_id": "abc"}, {"actor_id": 0}, {"actor_id": 2**63},
+        {"limit": 0}, {"limit": 101}, {"limit": "1.5"},
+        {"offset": -1}, {"offset": 2**63}, {"offset": "0.5"},
+    ):
+        assert client.get("/audit-events", headers=auditor, params=params).status_code == 422, params
+    response = client.get("/audit-events", headers=auditor, params={"limit": 100, "offset": 0})
+    assert response.status_code == 200
+    assert response.json() == []
