@@ -1,6 +1,8 @@
 import subprocess
 import sys
-from time import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from time import monotonic, sleep, time
 
 import jwt
 import psycopg
@@ -10,6 +12,8 @@ from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.errors import CheckViolation, ForeignKeyViolation
+
+from app.main import app
 
 
 @pytest.mark.parametrize(
@@ -253,3 +257,220 @@ def test_schema_enforces_withdrawal_and_audit_constraints(db):
         rejected_id = conn.execute(insert_withdrawal, (user_id, 100)).fetchone()[0]
         conn.execute(insert_event, (user_id, rejected_id, "created", None, "pending"))
         conn.execute(insert_event, (user_id, rejected_id, "rejected", "pending", "rejected"))
+
+
+@pytest.fixture
+def withdrawal_auth(client, users, jwt_secret):
+    def login(username):
+        response = client.post(
+            "/auth/login", data={"username": username, "password": users[username][1]},
+        )
+        assert response.status_code == 200
+        return {"Authorization": f"Bearer {response.json()['access_token']}"}
+
+    return login
+
+
+def create_withdrawal(client, headers, amount=10000):
+    response = client.post("/withdrawals", json={"amount_cents": amount}, headers=headers)
+    assert response.status_code == 201
+    return response.json()
+
+
+def withdrawal_events(db, withdrawal_id):
+    with psycopg.connect(db) as conn:
+        return conn.execute(
+            "SELECT actor_id, action, previous_status, new_status FROM public.audit_events "
+            "WHERE withdrawal_id = %s ORDER BY id", (withdrawal_id,),
+        ).fetchall()
+
+
+def test_withdrawal_routes_require_authentication(client):
+    for response in (
+        client.post("/withdrawals", json={"amount_cents": 10000}),
+        client.get("/withdrawals/1"),
+        client.get("/withdrawals?status=pending"),
+        client.post("/withdrawals/1/decision", json={"decision": "approved"}),
+    ):
+        assert response.status_code == 401
+        assert response.headers["WWW-Authenticate"] == "Bearer"
+
+
+def test_withdrawal_routes_advertise_oauth_in_openapi(client):
+    schema = client.get("/openapi.json").json()
+    schemes = schema["components"]["securitySchemes"]
+    for path, method in (
+        ("/withdrawals", "post"), ("/withdrawals", "get"),
+        ("/withdrawals/{id}", "get"), ("/withdrawals/{id}/decision", "post"),
+    ):
+        security, = schema["paths"][path][method]["security"]
+        scheme, = security
+        assert schemes[scheme]["flows"]["password"]["tokenUrl"] == "auth/login"
+
+
+def test_withdrawal_creation_and_detail_enforce_ownership(client, db, users, withdrawal_auth):
+    owner = withdrawal_auth("client_a")
+    other = withdrawal_auth("client_b")
+    withdrawal = create_withdrawal(client, owner, amount=2**63 - 1)
+    withdrawal_id = withdrawal["id"]
+    assert isinstance(withdrawal_id, int) and withdrawal_id > 0
+    assert datetime.fromisoformat(withdrawal["created_at"]).utcoffset() is not None
+    assert withdrawal == {
+        "id": withdrawal_id, "owner_id": users["client_a"][0], "amount_cents": 2**63 - 1,
+        "status": "pending", "created_at": withdrawal["created_at"],
+    }
+    path = f"/withdrawals/{withdrawal_id}"
+    for headers in (owner, withdrawal_auth("operator")):
+        detail = client.get(path, headers=headers)
+        assert detail.status_code == 200
+        assert detail.json() == withdrawal
+    hidden = client.get(path, headers=other)
+    missing = client.get("/withdrawals/9223372036854775807", headers=other)
+    assert hidden.status_code == missing.status_code == 404
+    assert hidden.json() == missing.json()
+    assert withdrawal_events(db, withdrawal_id) == [(users["client_a"][0], "created", None, "pending")]
+
+
+def test_withdrawal_routes_enforce_roles(client, db, withdrawal_auth):
+    owner = withdrawal_auth("client_a")
+    operator = withdrawal_auth("operator")
+    auditor = withdrawal_auth("auditor")
+    withdrawal_id = create_withdrawal(client, owner)["id"]
+    path = f"/withdrawals/{withdrawal_id}"
+    for headers in (operator, auditor):
+        assert client.post("/withdrawals", json={"amount_cents": 1}, headers=headers).status_code == 403
+    assert client.get(path, headers=auditor).status_code == 403
+    for headers in (owner, auditor):
+        assert client.get("/withdrawals?status=pending", headers=headers).status_code == 403
+        assert client.post(f"{path}/decision", json={"decision": "approved"}, headers=headers).status_code == 403
+    assert client.get(path, headers=owner).json()["status"] == "pending"
+    with psycopg.connect(db) as conn:
+        assert conn.execute("SELECT count(*) FROM public.withdrawals").fetchone() == (1,)
+        assert conn.execute("SELECT count(*) FROM public.audit_events").fetchone() == (1,)
+
+
+def test_withdrawal_validation_rejects_invalid_inputs_without_writes(client, db, withdrawal_auth):
+    owner = withdrawal_auth("client_a")
+    operator = withdrawal_auth("operator")
+    for amount in (0, -1, 2**63, True, "100", 100.0, None):
+        response = client.post("/withdrawals", json={"amount_cents": amount}, headers=owner)
+        assert response.status_code == 422, amount
+    for payload in ({}, {"amount_cents": 100, "owner_id": 2}):
+        assert client.post("/withdrawals", json=payload, headers=owner).status_code == 422
+    withdrawal_id = create_withdrawal(client, owner)["id"]
+    for invalid_id in (0, -1, 2**63, "not-an-id"):
+        path = f"/withdrawals/{invalid_id}"
+        assert client.get(path, headers=owner).status_code == 422
+        assert client.post(f"{path}/decision", json={"decision": "approved"}, headers=operator).status_code == 422
+    for payload in ({}, {"decision": "pending"}, {"decision": "approved", "actor_id": 2}):
+        response = client.post(f"/withdrawals/{withdrawal_id}/decision", json=payload, headers=operator)
+        assert response.status_code == 422
+    assert client.get("/withdrawals?status=unknown", headers=operator).status_code == 422
+    with psycopg.connect(db) as conn:
+        assert conn.execute("SELECT status FROM public.withdrawals").fetchall() == [("pending",)]
+        assert conn.execute("SELECT action FROM public.audit_events").fetchall() == [("created",)]
+
+
+@pytest.mark.parametrize("decision", ["approved", "rejected"])
+def test_withdrawal_operator_resolves_pending_once(client, db, users, withdrawal_auth, decision):
+    operator = withdrawal_auth("operator")
+    withdrawal = create_withdrawal(client, withdrawal_auth("client_a"))
+    pending = "/withdrawals?status=pending"
+    listing = client.get(pending, headers=operator)
+    assert listing.status_code == 200
+    assert listing.json() == [withdrawal]
+
+    withdrawal_id = withdrawal["id"]
+    path = f"/withdrawals/{withdrawal_id}/decision"
+    response = client.post(path, json={"decision": decision}, headers=operator)
+    assert response.status_code == 200
+    assert response.json() == {**withdrawal, "status": decision}
+    assert client.get(pending, headers=operator).json() == []
+    assert client.post(path, json={"decision": decision}, headers=operator).status_code == 409
+    missing = client.post(
+        "/withdrawals/9223372036854775807/decision", json={"decision": decision}, headers=operator,
+    )
+    assert missing.status_code == 404
+    assert withdrawal_events(db, withdrawal_id) == [
+        (users["client_a"][0], "created", None, "pending"),
+        (users["operator"][0], decision, "pending", decision),
+    ]
+
+
+@pytest.mark.parametrize("action", ["created", "approved"])
+def test_withdrawal_rolls_back_when_audit_insert_fails(client, db, users, withdrawal_auth, action):
+    owner = withdrawal_auth("client_a")
+    if action == "created":
+        path, payload, headers = "/withdrawals", {"amount_cents": 10000}, owner
+    else:
+        withdrawal_id = create_withdrawal(client, owner)["id"]
+        path = f"/withdrawals/{withdrawal_id}/decision"
+        payload, headers = {"decision": "approved"}, withdrawal_auth("operator")
+
+    with psycopg.connect(db) as conn:
+        conn.execute("""
+            CREATE FUNCTION public.fail_audit_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF NEW.action IN ('created', 'approved') THEN
+                    RAISE EXCEPTION 'audit insert failed';
+                END IF;
+                RETURN NEW;
+            END;
+            $$
+        """)
+        conn.execute("""
+            CREATE TRIGGER fail_audit_insert BEFORE INSERT ON public.audit_events
+            FOR EACH ROW EXECUTE FUNCTION public.fail_audit_insert()
+        """)
+    try:
+        with TestClient(app, raise_server_exceptions=False) as failing_client:
+            assert failing_client.post(path, json=payload, headers=headers).status_code == 500
+        if action == "created":
+            with psycopg.connect(db) as conn:
+                assert conn.execute("SELECT count(*) FROM public.withdrawals").fetchone() == (0,)
+                assert conn.execute("SELECT count(*) FROM public.audit_events").fetchone() == (0,)
+        else:
+            detail = client.get(f"/withdrawals/{withdrawal_id}", headers=owner)
+            assert detail.status_code == 200
+            assert detail.json()["status"] == "pending"
+            assert withdrawal_events(db, withdrawal_id) == [
+                (users["client_a"][0], "created", None, "pending"),
+            ]
+    finally:
+        with psycopg.connect(db) as conn:
+            conn.execute("DROP TRIGGER fail_audit_insert ON public.audit_events")
+            conn.execute("DROP FUNCTION public.fail_audit_insert()")
+
+    assert client.post(path, json=payload, headers=headers).status_code == (201 if action == "created" else 200)
+
+
+def test_concurrent_withdrawal_decisions_commit_only_one_event(client, db, users, withdrawal_auth):
+    operator = withdrawal_auth("operator")
+    withdrawal_id = create_withdrawal(client, withdrawal_auth("client_a"))["id"]
+    path = f"/withdrawals/{withdrawal_id}/decision"
+
+    with ThreadPoolExecutor(max_workers=2) as pool, psycopg.connect(db, autocommit=True) as observer:
+        with psycopg.connect(db) as lock:
+            lock.execute("SELECT id FROM public.withdrawals WHERE id = %s FOR UPDATE", (withdrawal_id,))
+            attempts = [
+                pool.submit(client.post, path, json={"decision": decision}, headers=operator)
+                for decision in ("approved", "rejected")
+            ]
+            # Release the row only after both HTTP requests are waiting on PostgreSQL locks.
+            deadline = monotonic() + 5
+            while observer.execute(
+                "SELECT count(*) FROM pg_stat_activity "
+                "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+            ).fetchone()[0] < 2:
+                assert monotonic() < deadline, "Both decisions did not reach the locked row"
+                sleep(0.01)
+
+        responses = [attempt.result(timeout=5) for attempt in attempts]
+
+    assert sorted(response.status_code for response in responses) == [200, 409]
+    winner = "approved" if responses[0].status_code == 200 else "rejected"
+    assert client.get(f"/withdrawals/{withdrawal_id}", headers=operator).json()["status"] == winner
+    assert withdrawal_events(db, withdrawal_id) == [
+        (users["client_a"][0], "created", None, "pending"),
+        (users["operator"][0], winner, "pending", winner),
+    ]
